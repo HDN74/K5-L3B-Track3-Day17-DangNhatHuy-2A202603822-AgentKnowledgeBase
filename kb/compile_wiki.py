@@ -80,14 +80,53 @@ Structure:
 
 NOTES_FILE = config.OUT / "page_notes.json"
 
+def _loads_obj(raw: str) -> dict:
+    """Parse a JSON object out of a model reply (tolerates ``` fences and chatter)."""
+    raw = raw or ""
+    start, end = raw.find("{"), raw.rfind("}")
+    try:
+        data = json.loads(raw[start:end + 1])
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _is_example_page(page: dict) -> bool:
+    return "example" in page.get("section", "").lower() or page["slug"].startswith("examples")
+
+
 
 # ------------------------------------------------------------------- 1. enrich
 def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {t}: {d}" for t, d in TOPICS.items())
+    prompt = (
+        f"Title: {page['title']}\n"
+        f"Slug: {page['slug']}\n"
+        f"Section: {page.get('section', '')}\n\n"
+        f"Topic ids:\n{topic_list}\n\n"
+        f"Page markdown:\n{page['markdown'][:6000]}"
+    )
+    data: dict = {}
+    for _ in range(2):  # một lần thử lại nếu model trả JSON hỏng
+        try:
+            data = _loads_obj(llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1200))
+        except Exception as e:
+            print(f"[page_notes] {page['slug']}: {e!r}", file=sys.stderr)
+            data = {}
+        if data:
+            break
+
+    summary = str(data.get("summary") or "").strip() or page["title"]
+    raw_topics = data.get("topics") if isinstance(data.get("topics"), list) else []
+    topics = list(dict.fromkeys(t for t in raw_topics if t in TOPICS))[:3]
+    if not topics:
+        topics = ["examples"] if _is_example_page(page) else ["getting-started"]
+    raw_facts = data.get("facts") if isinstance(data.get("facts"), list) else []
+    facts = [f.strip() for f in raw_facts if isinstance(f, str) and f.strip()][:10]
+    return {"summary": summary, "topics": topics, "facts": facts}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
@@ -107,6 +146,7 @@ def shingles(text: str, n: int = 5) -> set[str]:
     return {" ".join(words[i:i + n]) for i in range(max(0, len(words) - n + 1))}
 
 
+# -------------------------------------------------------------------- 2. dedup
 def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str, str]:
     """Map each duplicate slug -> its canonical slug.
 
@@ -115,11 +155,34 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
-
-
+    ordered = sorted(pages, key=lambda p: p["slug"])
+    sh = {p["slug"]: shingles(p["markdown"]) for p in ordered}
+    dup: dict[str, str] = {}
+    canonicals: list[dict] = []  # các trang chưa bị coi là bản sao, theo thứ tự slug
+    for page in ordered:
+        a = sh[page["slug"]]
+        match = None
+        if a:
+            for other in canonicals:
+                if other.get("section") == page.get("section"):
+                    continue
+                b = sh[other["slug"]]
+                if b and len(a & b) / len(a | b) >= threshold:
+                    match = other["slug"]
+                    break
+        if match:
+            dup[page["slug"]] = match
+        else:
+            canonicals.append(page)
+    return dup
 # ------------------------------------------------------------------ 3. compile
+def _by_source(facts: list[tuple[str, str]]) -> str:
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for slug, fact in facts:
+        grouped[slug].append(fact)
+    return "\n\n".join(f"[{slug}]\n" + "\n".join(f"- {f}" for f in fs) for slug, fs in grouped.items()) or "(none)"
+
+
 def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts: list[tuple[str, str]],
                   duplicates: list[tuple[str, str]]) -> str:
     """Return the markdown article for one topic (strong tier, COMPILE_SYSTEM).
@@ -127,9 +190,18 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
-
+    dup_note = "\n".join(f"- {d} is a near-copy of {c}" for d, c in duplicates) or "(none)"
+    prompt = (
+        f"Topic id: {topic}\nTopic scope: {TOPICS[topic]}\n\n"
+        f"Facts from pages tagged with this topic (grouped by source slug):\n{_by_source(member_facts)}\n\n"
+        f"Related facts from OTHER pages (use them to confirm or contradict the facts above, "
+        f"and to fill the Conflicts section; do not turn them into a new topic):\n{_by_source(related_facts)}\n\n"
+        f"Near-duplicate pages (same content, different framework; cite only the canonical slug "
+        f"and do not count a duplicate as an independent confirmation):\n{dup_note}"
+    )
+    text = llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=2500).strip()
+    text = re.sub(r"^```(?:markdown|md)?\s*\n|\n```\s*$", "", text)  # bỏ rào code nếu model bọc cả bài
+    return text
 
 def build(limit: int | None = None) -> dict:
     pages = load_pages()[:limit] if limit else load_pages()
