@@ -81,11 +81,46 @@ def _context(evidence: dict[str, dict]) -> str:
 
 
 # --------------------------------------------------------------------------- agent
+def _parse_verdict(raw: str) -> dict:
+    """Parse the controller's reply into a normalized verdict dict."""
+    raw = (raw or "").strip()
+    start, end = raw.find("{"), raw.rfind("}")  # chịu được ```json ... ``` hoặc lời dẫn thừa
+    try:
+        data = json.loads(raw[start:end + 1])
+        if not isinstance(data, dict):
+            data = {}
+    except (ValueError, TypeError):
+        data = {}
+
+    sufficient = data.get("sufficient") is True
+    action = str(data.get("action", "")).strip()
+    if sufficient or action not in TOOLS:
+        # đủ bằng chứng, hoặc action không hợp lệ/không parse được: dừng và trả lời
+        action = "answer"
+    return {
+        "sufficient": sufficient,
+        "missing": str(data.get("missing") or ""),
+        "action": action,
+        "arg": str(data.get("arg") or "").strip(),
+    }
+
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    previous = "\n".join(f"- {h['action']}({h['arg']})" for h in history
+                         if h["action"] != "answer") or "(none)"
+    user = (
+        f"Question: {question}\n\n"
+        f"Previous actions (do not repeat them):\n{previous}\n\n"
+        f"Evidence collected so far:\n{_context(evidence) or '(none)'}"
+    )
+    try:
+        raw = llm.chat(user, system=JUDGE_SYSTEM, tier="fast", max_tokens=300)
+    except Exception as e:
+        # không nuốt lỗi im lặng (thiếu API key, hết quota, ...): cảnh báo rồi coi như không parse được
+        print(f"[judge] llm.chat failed: {e!r}", file=sys.stderr)
+        raw = ""
+    return _parse_verdict(raw)
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,9 +133,41 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence: dict[str, dict] = {}
 
+    def add(items: list[dict]) -> int:
+        new = 0
+        for it in items:
+            if it["id"] not in evidence:
+                evidence[it["id"]] = it
+                new += 1
+        return new
+
+    add(tool_search(question))
+
+    trace: list[dict] = []
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        verdict["added"] = 0  # số mục bằng chứng mới do hành động của bước này thêm vào
+        trace.append(verdict)
+        if verdict["sufficient"] or verdict["action"] == "answer":
+            break
+        verdict["added"] = add(TOOLS[verdict["action"]](verdict["arg"]))
+        if verdict["added"] == 0:
+            break  # action không thêm gì mới: agent bị kẹt
+
+    context = _context(evidence)
+    pages = list(dict.fromkeys(
+        e["slug"] for e in evidence.values() if not e["id"].endswith("#links")
+    ))
+    return {
+        "answer": generate(question, context),
+        "pages": pages,
+        "steps": len(trace),
+        "sufficient": bool(trace and trace[-1]["sufficient"]),
+        "trace": trace,
+        "context_tokens": len(context) // 4,  # ước lượng thô ~4 ký tự/token
+    }
 
 if __name__ == "__main__":
     q = " ".join(sys.argv[1:]) or "Can I use the 3D view together with map mode?"

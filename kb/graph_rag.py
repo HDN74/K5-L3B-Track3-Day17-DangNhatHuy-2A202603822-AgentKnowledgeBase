@@ -20,7 +20,8 @@ from . import llm
 from .flat_rag import generate
 from .graph_build import canon, load
 from .retriever import get_retriever, tokenize
-
+from collections import Counter, deque
+from .crawl import load_pages
 SKIP_RELATIONS = {"IN_SECTION", "NEXT", "MEMBER_OF"}   # structural: they connect everything to everything
 HUB_DEGREE = 40                                        # do not expand *through* nodes busier than this
 MAX_FACTS = 40
@@ -35,6 +36,9 @@ def graph():
 def _label(g, n: str) -> str:
     return g.nodes[n].get("label", n)
 
+@lru_cache(maxsize=1)
+def _pages() -> dict[str, dict]:
+    return {p["slug"]: p for p in load_pages()}
 
 # --------------------------------------------------------------------------- seeds
 def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
@@ -44,9 +48,26 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    q = re.sub(r"\s+", " ", question.lower().replace("()", "")).strip()
 
+    matched: list[tuple[int, str]] = []
+    for n, d in g.nodes(data=True):
+        if not n.startswith(("sym:", "ent:")):
+            continue
+        label = canon(d.get("label", ""))
+        if not label or (" " not in label and len(label) < 4):
+            continue
+        # toàn từ: không dính vào ký tự chữ/số hai bên
+        if re.search(rf"(?<![a-z0-9]){re.escape(label)}(?![a-z0-9])", q):
+            matched.append((len(label), n))
+    matched.sort(key=lambda t: (-t[0], t[1]))  # nhãn dài (cụ thể) trước, ổn định
+
+    out = [n for _, n in matched]
+    for c in get_retriever().search(question, k_pages):
+        pid = f"page:{c['slug']}"
+        if pid in g:
+            out.append(pid)
+    return list(dict.fromkeys(out))
 
 # --------------------------------------------------------------------------- expand
 def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
@@ -55,9 +76,30 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    seed_set = {n for n in start if n in g}
+    visited = set(seed_set)
+    frontier = deque((n, 0) for n in dict.fromkeys(start) if n in seed_set)
+    seen_edges: set[tuple] = set()
+    edges: list[tuple] = []
 
+    while frontier:
+        node, depth = frontier.popleft()
+        if depth >= hops:
+            continue
+        if node not in seed_set and g.degree(node) > HUB_DEGREE:
+            continue  # tới được nhưng không đi tiếp qua hub
+        incident = ([(u, v, k, d, v) for u, v, k, d in g.out_edges(node, keys=True, data=True)]
+                    + [(u, v, k, d, u) for u, v, k, d in g.in_edges(node, keys=True, data=True)])
+        for u, v, k, d, other in incident:
+            if d.get("relation") in SKIP_RELATIONS:
+                continue
+            if (u, v, k) not in seen_edges:
+                seen_edges.add((u, v, k))
+                edges.append((u, v, d))
+            if other not in visited:
+                visited.add(other)
+                frontier.append((other, depth + 1))
+    return visited, edges
 
 # --------------------------------------------------------------------------- textualize
 def _edge_score(d: dict, question_tokens: set[str], g, u, v) -> float:
@@ -66,6 +108,7 @@ def _edge_score(d: dict, question_tokens: set[str], g, u, v) -> float:
     return {"llm": 3.0, "derived": 1.0}.get(d.get("layer"), 0.5) + len(words & question_tokens)
 
 
+# --------------------------------------------------------------------------- textualize
 def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[str, list[str]]:
     """Turn the subgraph into LLM context. Returns (context text, page slugs used).
 
@@ -77,10 +120,43 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    qtok = set(tokenize(question))
+    keep = [e for e in edges
+            if e[2].get("layer") == "llm" or e[2].get("relation") in {"RELATED", "LINKS_TO", "MENTIONS"}]
+    keep.sort(key=lambda e: (-_edge_score(e[2], qtok, g, e[0], e[1]), e[0], e[1]))
+    keep = keep[:MAX_FACTS]
 
+    lines = []
+    for u, v, d in keep:
+        line = f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}  [{d.get('source', '')}]"
+        if d.get("layer") == "llm" and d.get("evidence"):
+            line += f' "{d["evidence"]}"'
+        lines.append(line)
 
+    # trang đã tới được, xếp theo số fact trích dẫn, hòa thì theo thứ hạng BM25
+    reached = {n.removeprefix("page:") for n in nodes if n.startswith("page:")}
+    cites = Counter(d.get("source") for _, _, d in keep)
+    chunks = get_retriever().search(question, 40)
+    best: dict[str, str] = {}
+    rank: dict[str, int] = {}
+    for i, c in enumerate(chunks):
+        best.setdefault(c["slug"], c["text"])  # chunk đầu tiên = tốt nhất của trang đó
+        rank.setdefault(c["slug"], i)
+    ordered = sorted(reached, key=lambda s: (-cites.get(s, 0), rank.get(s, len(chunks)), s))[:MAX_PAGES]
+
+    passages, used = [], []
+    for slug in ordered:
+        text = best.get(slug)
+        if text is None and slug in _pages():  # trang không có chunk trong top 40: lấy phần đầu trang
+            text = _pages()[slug]["markdown"][:800]
+        if text:
+            passages.append(f"[{slug}] {text}")
+            used.append(slug)
+
+    context = "Facts:\n" + ("\n".join(lines) or "(none)")
+    if passages:
+        context += "\n\nPassages:\n" + "\n\n".join(passages)
+    return context, used
 # --------------------------------------------------------------------------- answer
 def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
     """GraphRAG answer. hybrid=True also appends the flat-RAG top-4 chunks (graph + text)."""
